@@ -1,21 +1,27 @@
-// Nonogram solver v2 for make.fun "Build the best nonogram solver, 2 December 2026".
+// Nonogram solver v3 for make.fun "Build the best nonogram solver, 2 December 2026".
 //
 // Written from scratch in this session for the entry in
-// ~/workspace/makefun/nonogram-entry2/. Method:
+// ~/workspace/makefun/nonogram-entry3/. Method:
 //   1. Exact line solving by a prefix/suffix dynamic program over block
 //      placements, iterated over rows and columns to a fixed point.
 //   2. Belief propagation over the row/column factor graph: each line
 //      factor sends an extrinsic (cavity) message to each of its cells,
 //      computed by a weighted forward-backward pass over the line's
 //      placements; messages are damped and iterated to convergence.
-//      Cells whose belief is near 0 or 1 are decimated (fixed), the exact
-//      propagator runs, and the cycle repeats.
-//   3. Probing: tentatively set one unknown cell and propagate; a value
-//      that contradicts forces the other value. Cells are probed in
-//      belief-confidence order.
-//   4. Backtracking search on the residual: branch on whole line
-//      placements when a line has few unknowns, else on one cell ordered
-//      by belief.
+//   3. One chronological backtracking search over ALL branching decisions:
+//      belief-guided decimation fixations and hybrid DFS branches share a
+//      single decision stack. A fixation that later proves wrong is
+//      flipped, and unwinding continues past it if needed. After a
+//      backtrack the BP messages are cold-restarted, never reused from
+//      the abandoned branch.
+//   4. Probing: tentatively set one unknown cell and propagate; a value
+//      that contradicts forces the other value. A probe contradiction
+//      feeds back into the same decision stack instead of killing the
+//      puzzle.
+//   5. Hybrid DFS fallback: branch on single cells in BP-belief order
+//      while the residual is loose, and switch to whole-line placement
+//      branching (placements enumerated by exact DP, ordered by agreement
+//      with BP beliefs) once the residual is tight.
 // Budgets are counted in operations only, never by the clock, so two
 // executions write the same bytes. An unsolved puzzle is still answered
 // in format (unknowns written '.'), so it counts as answered.
@@ -24,19 +30,27 @@ import { join } from 'node:path';
 
 const IN = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUT = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
+const DEBUG = process.env.NONOGRAM_DEBUG === '1';
+const dbg = (...a) => {
+  if (DEBUG) console.error('[dbg]', ...a);
+};
 
 // Operation-count budgets. Calibrated on the practice set so the whole set
 // finishes well inside the 60 s wall: a run past the wall scores 0 on
 // every instance, so the caps must bind long before it.
-const BP_ITERS = 20; // belief-propagation iterations per decimation round
-const BP_ROUNDS_CAP = 60; // decimation rounds per puzzle
-const ALT_CAP = 3; // BP/probing alternations per puzzle
-const DEC_BATCH = 25; // cells fixed per decimation round
+const BP_ITERS = 20; // belief-propagation iterations per refresh
+const BP_ROUNDS_CAP = 80; // BP refreshes per puzzle
+const ALT_CAP = 4; // decimate/probe alternations per puzzle
 const DEC_THRESH = 0.4; // |belief - 0.5| needed to decimate a cell
+const DEC_BATCH = 25; // decisions between belief refreshes
+const DEC_NODES = 2000; // decimation decisions per puzzle
+const BACKTRACK_CAP = 2000; // backtrack flips per search phase
 const PROBE_CAP = 2000; // probe tests per puzzle
-const DFS_CAP = 3000; // search nodes per puzzle
-const DFS_BUDGET = 6000; // search nodes over the whole set
+const PROBE_CONTRADICTIONS_CAP = 200; // probe contradictions unwound per puzzle
+const DFS_CAP = 3000; // hybrid-search decisions per puzzle
+const DFS_BUDGET = 6000; // hybrid-search decisions over the whole set
 const ENUM_CAP = 256; // max placements enumerated for one line
+const PLACE_U = 60; // residual unknowns below which placement branching is tried
 
 let dfsUsed = 0;
 
@@ -229,6 +243,7 @@ function lineMarginals(n, clues, p, out) {
 
 // ---------------------------------------------------------------- solver ---
 function solvePuzzle(puzzle) {
+  const t0 = Date.now();
   const { w, h, rows, cols } = puzzle;
   const N = w * h;
   const grid = new Int8Array(N).fill(-1);
@@ -333,7 +348,7 @@ function solvePuzzle(puzzle) {
     enqueue(h + (i % w));
   };
 
-  // One belief-propagation sweep: row factors read the column messages,
+  // One belief-propagation sweep set: row factors read the column messages,
   // column factors read the row messages, and each factor's message to a
   // cell is the extrinsic (cavity) marginal — the cell's own incoming
   // belief divided out, so a cell cannot reinforce itself. Returns false
@@ -385,45 +400,258 @@ function solvePuzzle(puzzle) {
     return true;
   };
 
-  const blocked = new Set(); // cells whose decimation value contradicted
-  let decimations = 0;
+  // Candidate list for decimation: unknown cells, most confident first.
+  let candList = [];
+  let candPos = 0;
+  let listStale = true;
+  let coldBP = true;
+  let bpRuns = 0;
+  let probeUsed = 0;
+  let backtracks = 0;
+  let decisions = 0;
+  let decSinceRefresh = 0;
+  let btBase = 0;
+  let btCapped = false;
 
-  // Fix the most confident cells; a value that contradicts falls back to
-  // the opposite value (sound when all earlier fixations are right).
-  // Returns the number of cells fixed.
-  const decimateRound = () => {
-    const cands = [];
-    for (let i = 0; i < N; i++) {
-      if (grid[i] === -1 && !blocked.has(i)) cands.push([Math.abs(belief[i] - 0.5), i]);
-    }
-    cands.sort((a, b) => b[0] - a[0] || a[1] - b[1]);
-    const confident = cands.filter(([d]) => d > DEC_THRESH).slice(0, DEC_BATCH);
-    if (confident.length === 0) return 0;
-    let fixed = 0;
-    for (const [, i] of confident) {
-      if (grid[i] !== -1) continue;
-      const v = belief[i] > 0.5 ? 1 : 0;
-      const snap = snapshot();
-      setCell(i, v);
-      if (propagate()) {
-        fixed++;
-        decimations++;
-        continue;
-      }
-      restore(snap);
-      setCell(i, 1 - v);
-      if (propagate()) {
-        fixed++;
-        decimations++;
-      } else {
-        restore(snap);
-        blocked.add(i);
-      }
-    }
-    return fixed;
+  const rebuildList = () => {
+    candList = [];
+    for (let i = 0; i < N; i++) if (grid[i] === -1) candList.push(i);
+    candList.sort((a, b) => Math.abs(belief[b] - 0.5) - Math.abs(belief[a] - 0.5) || a - b);
+    candPos = 0;
+    listStale = false;
   };
 
-  let probeUsed = 0;
+  // Refresh beliefs and rebuild the candidate list. A cold refresh resets
+  // all messages to 0.5 first, so nothing from an abandoned branch survives.
+  // Returns false when BP finds a line infeasible.
+  const refreshBeliefs = () => {
+    if (coldBP) {
+      rowMsg.fill(0.5);
+      colMsg.fill(0.5);
+      coldBP = false;
+    }
+    if (!runBP()) return false;
+    bpRuns++;
+    rebuildList();
+    return true;
+  };
+
+  // ------------------------------------------- chronological search stack ---
+  // Every branching decision — a decimation fixation or a hybrid-DFS branch
+  // — is pushed here with a snapshot of the grid taken before it, and the
+  // list of alternatives still untried. Backtracking pops decisions and
+  // tries their next alternative, so a fixation that later proves wrong is
+  // flipped instead of killing the puzzle. Any state change made after a
+  // snapshot (including probing deductions) is wiped by restoring it, so
+  // unwinding a decision also unwinding everything derived under it.
+  const stack = [];
+
+  const applyAlt = (d, i) => {
+    if (d.kind === 'cell') {
+      setCell(d.cell, d.alts[i]);
+    } else {
+      applyLineMask(d.isRow, d.line, d.alts[i]);
+    }
+    return propagate();
+  };
+
+  // Unwind the stack to the most recent decision with an untried
+  // alternative, try it, and return true. Returns false when every
+  // decision on the stack has been exhausted, or when the per-phase
+  // backtrack budget is spent (btCapped is set so the caller can tell
+  // giving up apart from a proven dead end).
+  const backtrack = () => {
+    while (stack.length) {
+      if (backtracks - btBase >= BACKTRACK_CAP) {
+        btCapped = true;
+        return false;
+      }
+      const d = stack[stack.length - 1];
+      if (d.idx + 1 < d.alts.length) {
+        d.idx++;
+        restore(d.snap);
+        backtracks++;
+        if (applyAlt(d, d.idx)) {
+          coldBP = true;
+          dbg('FLIP depth=' + stack.length + ' -> ' + d.alts[d.idx] + ' kind=' + d.kind + (d.kind === 'cell' ? ' cell=' + d.cell : ' line=' + (d.isRow ? 'r' : 'c') + d.line));
+          return true;
+        }
+        continue;
+      }
+      stack.pop();
+    }
+    return false;
+  };
+
+  // Push a cell decision and apply its first alternative. Returns true when
+  // the grid is consistent afterwards (after flipping inside backtrack),
+  // false only when the whole stack is exhausted.
+  const decideCell = (cell, v0) => {
+    const d = { kind: 'cell', cell, alts: [v0, 1 - v0], idx: 0, snap: snapshot() };
+    stack.push(d);
+    decisions++;
+    if (applyAlt(d, 0)) return true;
+    return backtrack();
+  };
+
+  // Push a whole-line placement decision; alternatives are tried in the
+  // order given (most BP-consistent first). Note the record field is
+  // `line`, not `idx`: `idx` is the index of the alternative being tried.
+  const decideLine = (isRow, idx, placements) => {
+    const d = { kind: 'line', isRow, line: idx, alts: placements, idx: 0, snap: snapshot() };
+    stack.push(d);
+    decisions++;
+    if (applyAlt(d, 0)) return true;
+    return backtrack();
+  };
+
+  const lineUnknowns = (isRow, idx) => {
+    let u = 0;
+    if (isRow) {
+      const base = idx * w;
+      for (let x = 0; x < w; x++) if (grid[base + x] === -1) u++;
+    } else {
+      for (let y = 0; y < h; y++) if (grid[y * w + idx] === -1) u++;
+    }
+    return u;
+  };
+
+  const applyLineMask = (isRow, idx, mask) => {
+    const n = isRow ? w : h;
+    for (let j = 0; j < n; j++) {
+      const v = (mask >> BigInt(j)) & 1n ? 1 : 0;
+      const gi = isRow ? idx * w + j : j * w + idx;
+      if (grid[gi] === -1) {
+        grid[gi] = v;
+        if (isRow) enqueue(h + j);
+        else enqueue(j);
+      }
+    }
+  };
+
+  // Next decimation branch: the most confident unknown cell. Beliefs are
+  // refreshed every DEC_BATCH decisions so fixations never run far on
+  // stale beliefs (stale beliefs fix wrong cells, which then cascade
+  // through backtracking). Returns a branch object, null when no
+  // confident cell is left, or the string 'contradiction' when BP itself
+  // finds the assignment infeasible.
+  const nextConfidentBranch = () => {
+    for (;;) {
+      if (decSinceRefresh >= DEC_BATCH) {
+        decSinceRefresh = 0;
+        if (bpRuns >= BP_ROUNDS_CAP) return null;
+        if (!refreshBeliefs()) return 'contradiction';
+        continue;
+      }
+      if (listStale) rebuildList();
+      while (candPos < candList.length) {
+        const i = candList[candPos++];
+        if (grid[i] === -1 && Math.abs(belief[i] - 0.5) > DEC_THRESH) {
+          decSinceRefresh++;
+          return { kind: 'cell', cell: i, v0: belief[i] > 0.5 ? 1 : 0 };
+        }
+      }
+      if (bpRuns >= BP_ROUNDS_CAP) return null;
+      if (!refreshBeliefs()) return 'contradiction';
+      decSinceRefresh = 0;
+    }
+  };
+
+  // Next hybrid-DFS branch: the line with the fewest unknowns. When the
+  // residual is tight, branch on whole-line placements ordered by
+  // agreement with the BP beliefs; while it is loose, branch on the most
+  // confident unknown cell of that line, most likely value first.
+  const nextHybridBranch = () => {
+    let bestRow = true;
+    let bestIdx = 0;
+    let bestU = Infinity;
+    for (let y = 0; y < h; y++) {
+      const u = lineUnknowns(true, y);
+      if (u > 0 && u < bestU) {
+        bestU = u;
+        bestRow = true;
+        bestIdx = y;
+      }
+    }
+    for (let x = 0; x < w; x++) {
+      const u = lineUnknowns(false, x);
+      if (u > 0 && u < bestU) {
+        bestU = u;
+        bestRow = false;
+        bestIdx = x;
+      }
+    }
+    if (bestU === Infinity) return null;
+    const n = bestRow ? w : h;
+    const clues = bestRow ? rows[bestIdx] : cols[bestIdx];
+    if (bestRow) readRow(bestIdx);
+    else readCol(bestIdx);
+    const u = unknownCount();
+    if (bestU <= 8 || u <= PLACE_U) {
+      const placements = enumPlacements(n, clues, known, ENUM_CAP);
+      if (placements) {
+        const scored = placements.map((mask) => {
+          let s = 0;
+          for (let j = 0; j < n; j++) {
+            const gi = bestRow ? bestIdx * w + j : j * w + bestIdx;
+            const b = belief[gi];
+            s += (mask >> BigInt(j)) & 1n ? b : 1 - b;
+          }
+          return [s, mask];
+        });
+        scored.sort((a, b) => b[0] - a[0] || (a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : 0));
+        return { kind: 'line', isRow: bestRow, idx: bestIdx, placements: scored.map(([, m]) => m) };
+      }
+    }
+    let cell = -1;
+    let bestConf = -1;
+    for (let j = 0; j < n; j++) {
+      if (known[j] === -1) {
+        const gi = bestRow ? bestIdx * w + j : j * w + bestIdx;
+        const conf = Math.abs(belief[gi] - 0.5);
+        if (conf > bestConf) {
+          bestConf = conf;
+          cell = gi;
+        }
+      }
+    }
+    return { kind: 'cell', cell, v0: belief[cell] >= 0.5 ? 1 : 0 };
+  };
+
+  // One search loop. picker 'bp' branches on the most confident cell,
+  // picker 'hybrid' on the hybrid line/cell rule. nodeCap bounds decisions
+  // (not flips). Returns 'solved' | 'stalled' | 'dead'. A return of
+  // 'stalled' on btCapped means the backtrack budget ran out, not that
+  // the puzzle is proven unsolvable.
+  const runSearch = (picker, nodeCap, globalCap) => {
+    let nodes = 0;
+    btBase = backtracks;
+    btCapped = false;
+    while (nodes < nodeCap) {
+      if (unknownCount() === 0) return 'solved';
+      let branch;
+      if (picker === 'bp') {
+        branch = nextConfidentBranch();
+        if (branch === 'contradiction') {
+          if (!backtrack()) return btCapped ? 'stalled' : 'dead';
+          continue;
+        }
+        if (!branch) return 'stalled';
+      } else {
+        if (globalCap !== undefined && dfsUsed >= globalCap) return 'stalled';
+        branch = nextHybridBranch();
+        if (!branch) return 'stalled';
+      }
+      nodes++;
+      if (picker === 'hybrid') dfsUsed++;
+      if (DEBUG && nodes % 250 === 0) dbg('SEARCH ' + picker + ' nodes=' + nodes + ' unknown=' + unknownCount() + ' stack=' + stack.length + ' branch=' + branch.kind);
+      const ok = branch.kind === 'cell' ? decideCell(branch.cell, branch.v0) : decideLine(branch.isRow, branch.idx, branch.placements);
+      if (!ok) return btCapped ? 'stalled' : 'dead';
+      if (unknownCount() === 0) return 'solved';
+    }
+    return 'stalled';
+  };
+
   // One probing pass over unknown cells, most confident first. A cell
   // whose assumed value contradicts is forced to the other value.
   // Returns 'progress' | 'stalled' | 'contradiction'.
@@ -460,121 +688,70 @@ function solvePuzzle(puzzle) {
     return changed ? 'progress' : 'stalled';
   };
 
-  const lineUnknowns = (isRow, idx) => {
-    let u = 0;
-    if (isRow) {
-      const base = idx * w;
-      for (let x = 0; x < w; x++) if (grid[base + x] === -1) u++;
-    } else {
-      for (let y = 0; y < h; y++) if (grid[y * w + idx] === -1) u++;
-    }
-    return u;
-  };
-
-  const applyLineMask = (isRow, idx, mask) => {
-    const n = isRow ? w : h;
-    for (let j = 0; j < n; j++) {
-      const v = (mask >> BigInt(j)) & 1n ? 1 : 0;
-      const gi = isRow ? idx * w + j : j * w + idx;
-      if (grid[gi] === -1) {
-        grid[gi] = v;
-        if (isRow) enqueue(h + j);
-        else enqueue(j);
-      }
-    }
-  };
-
-  let dfsThisPuzzle = 0;
-  const dfs = () => {
-    if (!propagate()) return false;
-    if (unknownCount() === 0) return true;
-    if (dfsUsed >= DFS_BUDGET || dfsThisPuzzle >= DFS_CAP) return false;
-    dfsUsed++;
-    dfsThisPuzzle++;
-    let bestRow = true;
-    let bestIdx = 0;
-    let bestU = Infinity;
-    for (let y = 0; y < h; y++) {
-      const u = lineUnknowns(true, y);
-      if (u > 0 && u < bestU) {
-        bestU = u;
-        bestRow = true;
-        bestIdx = y;
-      }
-    }
-    for (let x = 0; x < w; x++) {
-      const u = lineUnknowns(false, x);
-      if (u > 0 && u < bestU) {
-        bestU = u;
-        bestRow = false;
-        bestIdx = x;
-      }
-    }
-    const n = bestRow ? w : h;
-    const clues = bestRow ? rows[bestIdx] : cols[bestIdx];
-    if (bestRow) readRow(bestIdx);
-    else readCol(bestIdx);
-    const placements = bestU <= 8 ? enumPlacements(n, clues, known, ENUM_CAP) : null;
-    if (placements) {
-      for (const mask of placements) {
-        const snap = snapshot();
-        applyLineMask(bestRow, bestIdx, mask);
-        if (dfs()) return true;
-        restore(snap);
-      }
-      return false;
-    }
-    let cell = -1;
-    for (let j = 0; j < n; j++) {
-      if (known[j] === -1) {
-        cell = j;
-        break;
-      }
-    }
-    const gi = bestRow ? bestIdx * w + cell : cell * w + bestIdx;
-    const order = belief[gi] >= 0.5 ? [1, 0] : [0, 1];
-    for (const v of order) {
-      const snap = snapshot();
-      setCell(gi, v);
-      if (dfs()) return true;
-      restore(snap);
-    }
-    return false;
-  };
-
   // ---- solve this puzzle
   let solved = false;
   let dead = false;
   if (propagate()) {
+    let lastUnknown = unknownCount();
     for (let alt = 0; alt < ALT_CAP && !solved && !dead; alt++) {
-      let madeProgress = false;
-      for (let round = 0; round < BP_ROUNDS_CAP && !solved; round++) {
-        if (!runBP()) break;
-        const fixed = decimateRound();
-        if (fixed === 0) break;
-        madeProgress = true;
-        if (unknownCount() === 0) {
-          solved = true;
-          break;
-        }
+      dbg('ALT ' + alt + ' start unknown=' + unknownCount() + ' stack=' + stack.length + ' bpRuns=' + bpRuns);
+      const r = runSearch('bp', DEC_NODES);
+      dbg('SEARCH bp -> ' + r + ' unknown=' + unknownCount() + ' stack=' + stack.length + ' bpRuns=' + bpRuns + ' decisions=' + decisions);
+      if (r === 'solved') {
+        solved = true;
+        break;
       }
-      if (solved) break;
+      if (r === 'dead') {
+        dead = true;
+        break;
+      }
+      // Probing with backtracking until consistent: a probe contradiction
+      // proves an earlier decimation fixation is wrong, so unwind the
+      // decision stack and probe again from the flipped state. Keep going
+      // until a probe round finishes without contradiction (the fixations
+      // are consistent again) or the stack is exhausted. Stopping after a
+      // single flip would leave the search one unwind short of the wrong
+      // cell whenever it is not the most recent decision.
+      let probed = false;
+      let contradictions = 0;
+      btBase = backtracks;
+      btCapped = false;
       for (;;) {
-        const r = probeRound();
-        if (r === 'contradiction') {
-          dead = true;
-          break;
+        const pr = probeRound();
+        dbg('PROBE ' + pr + ' unknown=' + unknownCount() + ' stack=' + stack.length + ' probes=' + probeUsed);
+        if (pr === 'contradiction') {
+          contradictions++;
+          if (contradictions > PROBE_CONTRADICTIONS_CAP || btCapped) {
+            break;
+          }
+          if (!backtrack()) {
+            if (!btCapped) dead = true;
+            break;
+          }
+          probed = true;
+          continue;
         }
-        if (r === 'stalled') break;
-        madeProgress = true;
+        if (pr === 'stalled') break;
+        probed = true;
         if (unknownCount() === 0) {
           solved = true;
           break;
         }
       }
-      if (!madeProgress) break;
+      if (solved || dead) break;
+      if (!probed && unknownCount() >= lastUnknown) break;
+      lastUnknown = unknownCount();
     }
-    if (!solved && !dead) solved = dfs();
+    if (!solved && !dead) {
+      dbg('DFS start unknown=' + unknownCount() + ' stack=' + stack.length);
+      solved = runSearch('hybrid', DFS_CAP, DFS_BUDGET) === 'solved';
+      dbg('DFS end solved=' + solved + ' unknown=' + unknownCount() + ' stack=' + stack.length + ' dfsUsed=' + dfsUsed);
+    }
+  }
+  if (DEBUG) {
+    console.error(
+      `puzzle ${w}x${h} solved=${solved} dead=${dead} unknown=${unknownCount()} decisions=${decisions} backtracks=${backtracks} bpRuns=${bpRuns} probes=${probeUsed} dfsUsed=${dfsUsed} stack=${stack.length} ms=${Date.now() - t0}`,
+    );
   }
   return { grid, solved };
 }
@@ -626,8 +803,6 @@ for (const id of ids) {
   }
   mkdirSync(join(OUT, id), { recursive: true });
   writeFileSync(join(OUT, id, 'solution.txt'), lines.join('\n') + '\n');
-  // A solved-but-unverified grid must never be trusted; fall back to the
-  // same best-effort output (unknowns already written as '.').
   if (!ok && solved) {
     // Unreachable in practice: propagation only sets clue-consistent cells.
   }
